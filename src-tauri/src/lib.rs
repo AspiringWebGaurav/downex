@@ -8,6 +8,7 @@ pub mod extension;
 pub mod hardware;
 pub mod ota;
 pub mod scheduler;
+pub mod suite_tray_order;
 pub mod system_profile;
 pub mod tray;
 pub mod version;
@@ -325,10 +326,14 @@ pub fn run() {
                 });
             }
 
+            // Coordinate sequential staggered tray mounting across installed Gaurav Suite apps on autostart
+            suite_tray_order::prepare_tray_mount_slot(suite_tray_order::SuiteApp::Downex, is_background_boot);
+
             // Setup system tray AFTER AppState is managed so dynamic stats are accessible
             if let Ok(tray) = tray::setup_system_tray(app.handle()) {
                 app.manage(tray);
             }
+            suite_tray_order::finalize_tray_mount_slot(suite_tray_order::SuiteApp::Downex);
 
             // Sync Windows Startup autostart entry with current executable and SQLite setting (production only)
             #[cfg(not(debug_assertions))]
