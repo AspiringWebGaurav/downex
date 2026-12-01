@@ -123,29 +123,8 @@ pub fn get_programdata_ban_file_path() -> Option<PathBuf> {
 
 /// Resolves or initializes the Silicon Hardware ID across files and database
 pub fn get_or_init_silicon_hardware_id(db: Option<&crate::db::DatabaseManager>) -> String {
-    // 1. Check install directory: $INSTDIR/security/hardware_id.dat
-    if let Some(p) = get_install_hardware_id_path() {
-        if p.exists() {
-            if let Ok(content) = std::fs::read_to_string(&p) {
-                let trimmed = content.trim();
-                if trimmed.starts_with("DWNX-") && trimmed.len() >= 16 {
-                    return trimmed.to_string();
-                }
-            }
-        }
-    }
-
-    // 2. Check SQLite setting
-    if let Some(db) = db {
-        if let Ok(Some(saved)) = db.get_setting("silicon_hardware_id") {
-            let trimmed = saved.trim();
-            if trimmed.starts_with("DWNX-") && trimmed.len() >= 16 {
-                return trimmed.to_string();
-            }
-        }
-    }
-
-    // 3. Derive directly from silicon / hardware
+    // Always derive authoritative silicon HWID directly from firmware + machine identity
+    // so editing cached .dat/.json/SQLite values cannot spoof the hardware ID.
     let hwid = derive_silicon_hardware_id();
 
     // 4. Save to files of install
@@ -178,57 +157,122 @@ pub fn get_or_init_silicon_hardware_id(db: Option<&crate::db::DatabaseManager>) 
     hwid
 }
 
-/// Checks whether this machine is actively hardware banned across the 3 self-healing anchors
+const REG_BAN_SUBKEY: &str = r"Software\Downex\SystemIntegrity";
+
+fn compute_registry_ban_token(hwid: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(hwid.as_bytes());
+    hasher.update(b"|BANNED|DOWNEX_REG_BAN_V1");
+    format!("{:x}", hasher.finalize())
+}
+
+#[cfg(target_os = "windows")]
+fn read_registry_ban() -> Option<String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu.open_subkey(REG_BAN_SUBKEY).ok()?;
+    let state: String = key.get_value("State").ok()?;
+    let expected = compute_registry_ban_token(&derive_silicon_hardware_id());
+    if state == expected {
+        let reason: String = key
+            .get_value("Reason")
+            .unwrap_or_else(|_| "Hardware restriction enforced by ecosystem administrator.".to_string());
+        Some(reason)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_registry_ban() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn write_registry_ban(reason: &str) {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok((key, _)) = hkcu.create_subkey(REG_BAN_SUBKEY) {
+        let token = compute_registry_ban_token(&derive_silicon_hardware_id());
+        let _ = key.set_value("State", &token);
+        let _ = key.set_value("Reason", &reason);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn write_registry_ban(_reason: &str) {}
+
+#[cfg(target_os = "windows")]
+fn clear_registry_ban() {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let _ = hkcu.delete_subkey_all(REG_BAN_SUBKEY);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn clear_registry_ban() {}
+
+/// Checks whether this machine is actively hardware banned across all self-healing anchors + Registry
 pub fn check_is_hardware_banned(db: Option<&crate::db::DatabaseManager>) -> bool {
     let mut is_banned = false;
+    let mut any_missing = false;
     let mut ban_reason = String::from("Hardware restriction enforced by ecosystem administrator.");
 
-    // Anchor 1: $INSTDIR/security/hardware_ban.dat
-    if let Some(p) = get_install_ban_file_path() {
-        if p.exists() {
-            is_banned = true;
-            if let Ok(r) = std::fs::read_to_string(&p) {
-                if !r.trim().is_empty() { ban_reason = r.trim().to_string(); }
+    for path_opt in [
+        get_install_ban_file_path(),
+        get_programdata_ban_file_path(),
+        get_appdata_ban_file_path(),
+    ] {
+        if let Some(p) = path_opt {
+            if p.exists() {
+                is_banned = true;
+                if let Ok(r) = std::fs::read_to_string(&p) {
+                    if !r.trim().is_empty() {
+                        ban_reason = r.trim().to_string();
+                    }
+                }
+            } else {
+                any_missing = true;
             }
         }
     }
 
-    // Anchor 2: %ALLUSERSPROFILE%/Downex/hardware_ban.dat
-    if let Some(p) = get_programdata_ban_file_path() {
-        if p.exists() {
-            is_banned = true;
-            if let Ok(r) = std::fs::read_to_string(&p) {
-                if !r.trim().is_empty() { ban_reason = r.trim().to_string(); }
-            }
+    if let Some(reg_reason) = read_registry_ban() {
+        is_banned = true;
+        if !reg_reason.trim().is_empty() {
+            ban_reason = reg_reason.trim().to_string();
         }
+    } else {
+        any_missing = true;
     }
 
-    // Anchor 3: %LOCALAPPDATA%/com.downex.manager/hardware_ban.dat
-    if let Some(p) = get_appdata_ban_file_path() {
-        if p.exists() {
-            is_banned = true;
-        }
-    }
-
-    // Anchor 4: SQLite Database setting
+    // Anchor 5: SQLite Database setting
     if let Some(db) = db {
         if let Ok(Some(val)) = db.get_setting("is_hardware_banned") {
             if val.trim().eq_ignore_ascii_case("true") {
                 is_banned = true;
+            } else {
+                any_missing = true;
             }
+        } else {
+            any_missing = true;
         }
     }
 
-    // Self-Healing: Only re-sync anchors once per boot when ban is detected
-    static SELF_HEALED_THIS_BOOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if is_banned && !SELF_HEALED_THIS_BOOT.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if is_banned && any_missing {
         enforce_local_hardware_ban(&ban_reason, db);
     }
 
     is_banned
 }
 
-/// Enforces the hardware ban locally, writing locked files across all anchors
+/// Enforces the hardware ban locally, writing locked files across all anchors + Registry
 pub fn enforce_local_hardware_ban(reason: &str, db: Option<&crate::db::DatabaseManager>) {
     let reason_payload = if reason.trim().is_empty() {
         "Hardware restriction enforced by ecosystem administrator."
@@ -236,37 +280,26 @@ pub fn enforce_local_hardware_ban(reason: &str, db: Option<&crate::db::DatabaseM
         reason.trim()
     };
 
-    // 1. Write Anchor 1: $INSTDIR/security/hardware_ban.dat
-    if let Some(p) = get_install_ban_file_path() {
-        if let Some(parent) = p.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    for path_opt in [
+        get_install_ban_file_path(),
+        get_programdata_ban_file_path(),
+        get_appdata_ban_file_path(),
+    ] {
+        if let Some(p) = path_opt {
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            #[cfg(target_os = "windows")]
+            clear_file_readonly_system(&p);
+            let _ = std::fs::write(&p, reason_payload.as_bytes());
+            #[cfg(target_os = "windows")]
+            set_file_readonly_system(&p);
         }
-        let _ = std::fs::write(&p, reason_payload.as_bytes());
-        #[cfg(target_os = "windows")]
-        set_file_readonly_system(&p);
     }
 
-    // 2. Write Anchor 2: %ALLUSERSPROFILE%/Downex/hardware_ban.dat
-    if let Some(p) = get_programdata_ban_file_path() {
-        if let Some(parent) = p.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&p, reason_payload.as_bytes());
-        #[cfg(target_os = "windows")]
-        set_file_readonly_system(&p);
-    }
+    write_registry_ban(reason_payload);
 
-    // 3. Write Anchor 3: %LOCALAPPDATA%/com.downex.manager/hardware_ban.dat
-    if let Some(p) = get_appdata_ban_file_path() {
-        if let Some(parent) = p.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&p, reason_payload.as_bytes());
-        #[cfg(target_os = "windows")]
-        set_file_readonly_system(&p);
-    }
-
-    // 4. Update SQLite
+    // Update SQLite
     if let Some(db) = db {
         let _ = db.set_setting("is_hardware_banned", "true");
         let _ = db.set_setting("hardware_ban_reason", reason_payload);
@@ -275,28 +308,21 @@ pub fn enforce_local_hardware_ban(reason: &str, db: Option<&crate::db::DatabaseM
 
 /// Removes the ban markers across all anchors when an authenticated UNBAN arrives
 pub fn lift_local_hardware_ban(db: Option<&crate::db::DatabaseManager>) {
-    // 1. Remove Anchor 1
-    if let Some(p) = get_install_ban_file_path() {
-        #[cfg(target_os = "windows")]
-        clear_file_readonly_system(&p);
-        let _ = std::fs::remove_file(&p);
+    for path_opt in [
+        get_install_ban_file_path(),
+        get_programdata_ban_file_path(),
+        get_appdata_ban_file_path(),
+    ] {
+        if let Some(p) = path_opt {
+            #[cfg(target_os = "windows")]
+            clear_file_readonly_system(&p);
+            let _ = std::fs::remove_file(&p);
+        }
     }
 
-    // 2. Remove Anchor 2
-    if let Some(p) = get_programdata_ban_file_path() {
-        #[cfg(target_os = "windows")]
-        clear_file_readonly_system(&p);
-        let _ = std::fs::remove_file(&p);
-    }
+    clear_registry_ban();
 
-    // 3. Remove Anchor 3
-    if let Some(p) = get_appdata_ban_file_path() {
-        #[cfg(target_os = "windows")]
-        clear_file_readonly_system(&p);
-        let _ = std::fs::remove_file(&p);
-    }
-
-    // 4. Update SQLite
+    // Update SQLite
     if let Some(db) = db {
         let _ = db.set_setting("is_hardware_banned", "false");
         let _ = db.delete_setting("hardware_ban_reason");
