@@ -107,8 +107,49 @@ function syncNoticesThroughAppVersion(list: unknown, pulseOnReveal: boolean): Pr
   const nextSig = buildNoticesSignature(incomingList);
 
   return runAppVersionPacketSync(
-    () => {
+    async () => {
+      const { updateService } = await import('./updateService');
+      const curState = updateService.getStatus().state;
+      const canShowPacket = curState === 'idle';
+      if (canShowPacket) {
+        const totalMs = 3000;
+        const startedAt = Date.now();
+        updateService.notify({
+          state: 'downloading',
+          isSilentSync: false,
+          progress: { percentage: 1, downloadedBytes: 0, totalBytes: 0 },
+        });
+        while (true) {
+          const elapsed = Date.now() - startedAt;
+          if (elapsed >= totalMs) break;
+          const pct = Math.min(99, Math.max(1, Math.floor((elapsed / totalMs) * 100)));
+          updateService.notify({
+            progress: { percentage: pct, downloadedBytes: 0, totalBytes: 0 },
+          });
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        updateService.notify({
+          progress: { percentage: 100, downloadedBytes: 0, totalBytes: 0 },
+        });
+        await new Promise((r) => setTimeout(r, 120));
+
+        updateService.notify({ state: 'ready', isSilentSync: false });
+        await new Promise((r) => setTimeout(r, 1000));
+
+        updateService.notify({
+          state: incomingList.length === 0 ? 'marquee_remove' : 'marquee_update',
+          isSilentSync: false,
+        });
+        await new Promise((r) => setTimeout(r, 2000));
+
+        updateService.notify({ state: 'dispatching', isSilentSync: false });
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+
       useMarqueeNoticeStore.getState().setNotices(incomingList, pulseOnReveal && incomingList.length > 0);
+      if (canShowPacket && updateService.getStatus().state === 'dispatching') {
+        updateService.notify({ state: 'idle', isSilentSync: false });
+      }
     },
     () => nextSig !== buildNoticesSignature(useMarqueeNoticeStore.getState().notices)
   );

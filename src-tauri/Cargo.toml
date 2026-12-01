@@ -1,6 +1,6 @@
 [package]
 name = "downex"
-version = "0.0.1"
+version = "0.0.9"
 default-run = "downex"
 description = "Downex - Independent High-Performance Windows Download Manager"
 authors = ["Gaurav Patil"]

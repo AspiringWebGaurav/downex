@@ -233,6 +233,12 @@ export const DownexSidebar: React.FC<DownexSidebarProps> = ({
       case 'waiting_timer':
       case 'queued':
         return 'QUEUED';
+      case 'marquee_update':
+        return 'MARQUEE UPDATE';
+      case 'marquee_remove':
+        return 'MARQUEE REMOVE';
+      case 'dispatching':
+        return 'DISPATCHING';
       default:
         return '';
     }
@@ -262,6 +268,12 @@ export const DownexSidebar: React.FC<DownexSidebarProps> = ({
         return darkMode ? 'text-sky-400 font-semibold animate-pulse' : 'text-sky-600 font-semibold animate-pulse';
       case 'restarting':
         return darkMode ? 'text-purple-400 font-semibold animate-pulse' : 'text-purple-600 font-semibold animate-pulse';
+      case 'marquee_update':
+        return darkMode ? 'text-emerald-400 font-semibold animate-pulse' : 'text-emerald-600 font-semibold animate-pulse';
+      case 'marquee_remove':
+        return darkMode ? 'text-amber-400 font-semibold animate-pulse' : 'text-amber-600 font-semibold animate-pulse';
+      case 'dispatching':
+        return darkMode ? 'text-indigo-400 font-semibold animate-pulse' : 'text-indigo-600 font-semibold animate-pulse';
       default:
         return darkMode ? 'text-emerald-400 font-semibold' : 'text-emerald-600 font-semibold';
     }
@@ -275,6 +287,9 @@ export const DownexSidebar: React.FC<DownexSidebarProps> = ({
           status.state === 'patching' ||
           status.state === 'installing' ||
           status.state === 'ready' ||
+          status.state === 'marquee_update' ||
+          status.state === 'marquee_remove' ||
+          status.state === 'dispatching' ||
           status.state === 'restarting'
         )
         ? 100
@@ -367,6 +382,9 @@ export const DownexSidebar: React.FC<DownexSidebarProps> = ({
       status.state === 'patching' ||
       status.state === 'ready' ||
       status.state === 'installing' ||
+      status.state === 'marquee_update' ||
+      status.state === 'marquee_remove' ||
+      status.state === 'dispatching' ||
       status.state === 'restarting'
     );
 

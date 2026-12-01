@@ -46,6 +46,9 @@ export type UpdateState =
   | 'restarting'
   | 'waiting_timer'
   | 'queued'
+  | 'marquee_update'
+  | 'marquee_remove'
+  | 'dispatching'
   | 'up-to-date'
   | 'error';
 
