@@ -130,23 +130,6 @@ export const useAppVersionStore = create<AppVersionStore>((set, get) => {
 
     initVersion: async () => {
       try {
-        // In dev mode, clean legacy pre-purge test keys (>= 0.0.40) from local storage on startup
-        if (typeof import.meta !== 'undefined' && (import.meta as any).env?.DEV) {
-          try {
-            const persisted = localStorage.getItem('downex_persisted_version');
-            const lastVer = localStorage.getItem('downex_last_known_version');
-            if (
-              (persisted && compareSemver(cleanVersion(persisted), '0.0.40') >= 0) ||
-              (lastVer && compareSemver(cleanVersion(lastVer), '0.0.40') >= 0)
-            ) {
-              localStorage.removeItem('downex_persisted_version');
-              localStorage.removeItem('downex_last_known_version');
-              localStorage.removeItem('downex_recently_updated');
-              localStorage.removeItem(PERSISTED_UPDATE_KEY);
-            }
-          } catch {}
-        }
-
         const rawVer = await getResolvedVersion();
         const cleaned = cleanVersion(rawVer);
         set({

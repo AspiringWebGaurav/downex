@@ -708,6 +708,11 @@ pub fn launch_external_updater_and_exit(
         };
 
         if is_dev_env {
+            // Persist target version before exiting so dev supervisor restart does not loop.
+            crate::version::write_persisted_version(app, None, clean_ver);
+            if !validated_staged.is_empty() {
+                let _ = std::fs::remove_file(&validated_staged);
+            }
             // Only signal dev runner in debug/runner builds; release keeps install root clean
             let temp_downex = std::env::temp_dir().join("com.downex.manager");
             let _ = std::fs::create_dir_all(&temp_downex);
@@ -721,7 +726,7 @@ pub fn launch_external_updater_and_exit(
         let pid = std::process::id();
         let mut cmd = std::process::Command::new(&updater_exe);
         cmd.arg(format!("--target-version={}", clean_ver));
-        if !validated_staged.is_empty() {
+        if !validated_staged.is_empty() && !is_dev_env {
             cmd.arg(format!("--staged-file={}", validated_staged));
         }
         cmd.arg(format!("--parent-pid={}", pid))

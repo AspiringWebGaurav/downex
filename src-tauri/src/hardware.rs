@@ -1,5 +1,6 @@
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Queries SMBIOS firmware tables on Windows via kernel32!GetSystemFirmwareTable
 #[cfg(target_os = "windows")]
@@ -42,14 +43,74 @@ fn get_machine_guid() -> Option<String> {
     crypto_key.get_value("MachineGuid").ok()
 }
 
-/// Computes the persistent Silicon Hardware Fingerprint (Format: DWNX-XXXX-XXXX-XXXX)
+/// Extracts strictly immutable SMBIOS identity tables (Type 1 System Info minus Wake-up Type,
+/// Type 2 Baseboard, Type 3 System Enclosure) so volatile battery/sensor/event-log/OEM tables
+/// never mutate the device fingerprint across reboots or power transitions.
+#[cfg(target_os = "windows")]
+fn extract_immutable_smbios_identity(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    // RawSMBIOSData begins with an 8-byte header before the SMBIOS structure table
+    if raw.len() <= 8 {
+        return out;
+    }
+    let table = &raw[8..];
+    let mut i = 0usize;
+    while i + 3 < table.len() {
+        let struct_type = table[i];
+        let struct_len = table[i + 1] as usize;
+        if struct_len < 4 || i + struct_len > table.len() {
+            break;
+        }
+        // Scan past formatted area and its double-null-terminated string table
+        let mut str_end = i + struct_len;
+        while str_end + 1 < table.len() && !(table[str_end] == 0 && table[str_end + 1] == 0) {
+            str_end += 1;
+        }
+        let next_i = if str_end + 1 < table.len() {
+            str_end + 2
+        } else {
+            table.len()
+        };
+
+        // Type 127 marks End-of-Table
+        if struct_type == 127 {
+            break;
+        }
+
+        if struct_type == 1 || struct_type == 2 || struct_type == 3 {
+            out.push(struct_type);
+            if struct_type == 1 && struct_len >= 0x19 {
+                // Skip handle (bytes 2..4) and volatile Wake-up Type byte (offset 0x18)
+                out.extend_from_slice(&table[i + 4..i + 0x18]);
+                if struct_len > 0x19 {
+                    out.extend_from_slice(&table[i + 0x19..i + struct_len]);
+                }
+            } else {
+                out.extend_from_slice(&table[i + 4..i + struct_len]);
+            }
+            if next_i > i + struct_len {
+                out.extend_from_slice(&table[i + struct_len..next_i]);
+            }
+        }
+
+        i = next_i;
+    }
+    out
+}
+
+/// Computes the persistent Silicon Hardware Fingerprint (Format: DWNX-XXXX-XXXX-XXXX-XXXX)
 pub fn derive_silicon_hardware_id() -> String {
     let mut hasher = Sha256::new();
 
-    // 1. SMBIOS table
+    // 1. Immutable SMBIOS identity structures (falls back to raw SMBIOS only if parser finds none)
     #[cfg(target_os = "windows")]
     if let Some(smbios) = get_smbios_raw_bytes() {
-        hasher.update(&smbios);
+        let immutable = extract_immutable_smbios_identity(&smbios);
+        if !immutable.is_empty() {
+            hasher.update(&immutable);
+        } else {
+            hasher.update(&smbios);
+        }
     }
 
     // 2. Windows Registry MachineGuid
@@ -58,20 +119,16 @@ pub fn derive_silicon_hardware_id() -> String {
         hasher.update(guid.as_bytes());
     }
 
-    // 3. Environment/Architecture Salt
+    // 3. Static Compile-Time Target Identity (no mutable shell env vars)
     let arch = std::env::consts::ARCH;
     let os = std::env::consts::OS;
-    let proc_id = std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_default();
-    let num_procs = std::env::var("NUMBER_OF_PROCESSORS").unwrap_or_default();
     hasher.update(arch.as_bytes());
     hasher.update(os.as_bytes());
-    hasher.update(proc_id.as_bytes());
-    hasher.update(num_procs.as_bytes());
 
     let result = hasher.finalize();
     let hex_hash = format!("{:x}", result);
 
-    // Format as 16-character grouped identifier: DWNX-XXXX-XXXX-XXXX
+    // Format as 16-character grouped identifier: DWNX-XXXX-XXXX-XXXX-XXXX
     let chunk1 = &hex_hash[0..4];
     let chunk2 = &hex_hash[4..8];
     let chunk3 = &hex_hash[8..12];
@@ -121,13 +178,161 @@ pub fn get_programdata_ban_file_path() -> Option<PathBuf> {
     }
 }
 
-/// Resolves or initializes the Silicon Hardware ID across files and database
-pub fn get_or_init_silicon_hardware_id(db: Option<&crate::db::DatabaseManager>) -> String {
-    // Always derive authoritative silicon HWID directly from firmware + machine identity
-    // so editing cached .dat/.json/SQLite values cannot spoof the hardware ID.
-    let hwid = derive_silicon_hardware_id();
+const REG_IDENTITY_SUBKEY: &str = r"Software\Downex\DeviceIdentity";
 
-    // 4. Save to files of install
+fn is_valid_canonical_hwid(candidate: &str) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.len() != 24 || !trimmed.starts_with("DWNX-") {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    parts.len() == 5
+        && parts[0] == "DWNX"
+        && parts[1..]
+            .iter()
+            .all(|seg| seg.len() == 4 && seg.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+fn compute_identity_seal(hwid: &str, machine_guid: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(hwid.trim().to_uppercase().as_bytes());
+    hasher.update(b"|");
+    hasher.update(machine_guid.trim().as_bytes());
+    hasher.update(b"|DOWNEX_IDENTITY_ANCHOR_V1");
+    format!("{:x}", hasher.finalize())
+}
+
+#[cfg(target_os = "windows")]
+fn read_registry_anchored_hwid(machine_guid: &str) -> Option<String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu.open_subkey(REG_IDENTITY_SUBKEY).ok()?;
+    let hwid: String = key.get_value("HardwareId").ok()?;
+    let saved_guid: String = key.get_value("MachineGuid").ok()?;
+    let seal: String = key.get_value("AnchorSeal").ok()?;
+
+    let clean_hwid = hwid.trim().to_uppercase();
+    if !is_valid_canonical_hwid(&clean_hwid) {
+        return None;
+    }
+    if !machine_guid.is_empty() && saved_guid.trim() != machine_guid.trim() {
+        return None;
+    }
+    if seal == compute_identity_seal(&clean_hwid, machine_guid) {
+        Some(clean_hwid)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_registry_anchored_hwid(_machine_guid: &str) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn write_registry_anchored_hwid(hwid: &str, machine_guid: &str) {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok((key, _)) = hkcu.create_subkey(REG_IDENTITY_SUBKEY) {
+        let clean = hwid.trim().to_uppercase();
+        let seal = compute_identity_seal(&clean, machine_guid);
+        let _ = key.set_value("HardwareId", &clean);
+        let _ = key.set_value("MachineGuid", &machine_guid);
+        let _ = key.set_value("AnchorSeal", &seal);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn write_registry_anchored_hwid(_hwid: &str, _machine_guid: &str) {}
+
+fn read_appdata_hardware_id() -> Option<String> {
+    let local_app = std::env::var("LOCALAPPDATA").ok()?;
+    let sidecar = PathBuf::from(local_app)
+        .join("com.downex.manager")
+        .join("hardware_id.json");
+    let raw = std::fs::read_to_string(&sidecar).ok()?;
+    let parsed = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let id = parsed
+        .get("hardware_id")
+        .and_then(|v| v.as_str())?
+        .trim()
+        .to_uppercase();
+    if is_valid_canonical_hwid(&id) {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+fn read_programdata_hardware_id() -> Option<String> {
+    let prog_data = std::env::var("ALLUSERSPROFILE").ok()?;
+    let p = PathBuf::from(prog_data).join("Downex").join("hardware_id.dat");
+    let raw = std::fs::read_to_string(&p).ok()?;
+    let clean = raw.trim().to_uppercase();
+    if is_valid_canonical_hwid(&clean) {
+        Some(clean)
+    } else {
+        None
+    }
+}
+
+fn resolve_or_anchor_hwid(db: Option<&crate::db::DatabaseManager>) -> String {
+    static CACHED_HWID: OnceLock<String> = OnceLock::new();
+    if let Some(cached) = CACHED_HWID.get() {
+        return cached.clone();
+    }
+
+    #[cfg(target_os = "windows")]
+    let machine_guid = get_machine_guid().unwrap_or_default();
+    #[cfg(not(target_os = "windows"))]
+    let machine_guid = String::new();
+
+    // 1. Authoritative HKCU sealed device identity (identical across installed, dev terminal, and CLI runs)
+    let hwid = if let Some(anchored) = read_registry_anchored_hwid(&machine_guid) {
+        anchored
+    } else if let Some(pd) = read_programdata_hardware_id() {
+        pd
+    } else if let Some(ad) = read_appdata_hardware_id() {
+        ad
+    } else if let Some(inst) = get_install_hardware_id_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| is_valid_canonical_hwid(s))
+    {
+        inst
+    } else if let Some(db_id) = db
+        .and_then(|d| d.get_setting("silicon_hardware_id").ok().flatten())
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| is_valid_canonical_hwid(s))
+    {
+        db_id
+    } else {
+        derive_silicon_hardware_id()
+    };
+
+    write_registry_anchored_hwid(&hwid, &machine_guid);
+    if let Ok(prog_data) = std::env::var("ALLUSERSPROFILE") {
+        let p = PathBuf::from(prog_data).join("Downex").join("hardware_id.dat");
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&p, hwid.as_bytes());
+    }
+
+    let _ = CACHED_HWID.set(hwid.clone());
+    hwid
+}
+
+/// Resolves or initializes the Silicon Hardware ID across anchored registry, files, and database
+pub fn get_or_init_silicon_hardware_id(db: Option<&crate::db::DatabaseManager>) -> String {
+    let hwid = resolve_or_anchor_hwid(db);
+
+    // Save to files of install
     if let Some(p) = get_install_hardware_id_path() {
         if let Some(parent) = p.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -135,7 +340,7 @@ pub fn get_or_init_silicon_hardware_id(db: Option<&crate::db::DatabaseManager>) 
         let _ = std::fs::write(&p, hwid.as_bytes());
     }
 
-    // 5. Save to AppData
+    // Save to AppData
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
         let sidecar = PathBuf::from(local_app).join("com.downex.manager").join("hardware_id.json");
         if let Some(parent) = sidecar.parent() {
@@ -148,7 +353,7 @@ pub fn get_or_init_silicon_hardware_id(db: Option<&crate::db::DatabaseManager>) 
         let _ = std::fs::write(&sidecar, serde_json::to_string_pretty(&payload).unwrap_or_default());
     }
 
-    // 6. Save to SQLite
+    // Save to SQLite
     if let Some(db) = db {
         let _ = db.set_setting("silicon_hardware_id", &hwid);
         let _ = db.set_setting("installation_id", &hwid);
@@ -174,7 +379,7 @@ fn read_registry_ban() -> Option<String> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let key = hkcu.open_subkey(REG_BAN_SUBKEY).ok()?;
     let state: String = key.get_value("State").ok()?;
-    let expected = compute_registry_ban_token(&derive_silicon_hardware_id());
+    let expected = compute_registry_ban_token(&resolve_or_anchor_hwid(None));
     if state == expected {
         let reason: String = key
             .get_value("Reason")
@@ -197,7 +402,7 @@ fn write_registry_ban(reason: &str) {
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     if let Ok((key, _)) = hkcu.create_subkey(REG_BAN_SUBKEY) {
-        let token = compute_registry_ban_token(&derive_silicon_hardware_id());
+        let token = compute_registry_ban_token(&resolve_or_anchor_hwid(None));
         let _ = key.set_value("State", &token);
         let _ = key.set_value("Reason", &reason);
     }

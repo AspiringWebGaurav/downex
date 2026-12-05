@@ -46,7 +46,8 @@ export function sanitizeNoticeSpeed(raw: unknown): number {
 export function computeMarqueeDurationSec(text: string, speed?: number): number {
   const safeSpeed = sanitizeNoticeSpeed(speed);
   const baseDuration = Math.min(34, Math.max(16, 14 + text.length * 0.14));
-  return Math.round(Math.min(48, Math.max(8, baseDuration / safeSpeed)) * 10) / 10;
+  // +15% faster scroll cadence over previous 1.33x (~1.53x total)
+  return Math.round(Math.min(48, Math.max(4.0, baseDuration / (safeSpeed * 1.53))) * 10) / 10;
 }
 
 function escapeRegExp(value: string): string {
@@ -131,6 +132,9 @@ export function resolveDesktopNoticeAppearance(notice: MarqueeNotice): {
     DEFAULT_LABEL_BY_TONE[notice.tone] ||
     'NOTICE';
 
+  const glassBase =
+    'bg-transparent border-transparent shadow-none text-zinc-800 dark:text-zinc-200';
+
   const colorMap: Record<
     MarqueeNoticeColor,
     { dot: string; dotRing: string; badge: string; glass: string }
@@ -138,44 +142,44 @@ export function resolveDesktopNoticeAppearance(notice: MarqueeNotice): {
     zinc: {
       dot: 'bg-zinc-600 dark:bg-zinc-300',
       dotRing: 'ring-2 ring-zinc-500/20',
-      badge: 'bg-zinc-900/10 text-zinc-800 border-zinc-300/75 dark:bg-zinc-400/15 dark:text-zinc-200 dark:border-zinc-500/35',
-      glass: 'bg-zinc-100/85 dark:bg-zinc-900/85 border-zinc-300/75 dark:border-zinc-700/80 text-zinc-900 dark:text-zinc-100 shadow-2xs',
+      badge: 'bg-zinc-900/[0.07] text-zinc-800 border-zinc-900/10 dark:bg-white/10 dark:text-zinc-200 dark:border-white/15',
+      glass: glassBase,
     },
     emerald: {
       dot: 'bg-emerald-500',
       dotRing: 'ring-2 ring-emerald-500/25',
-      badge: 'bg-emerald-500/12 text-emerald-800 border-emerald-500/25 dark:bg-emerald-400/15 dark:text-emerald-200 dark:border-emerald-400/30',
-      glass: 'bg-emerald-50/80 dark:bg-emerald-950/45 border-emerald-300/70 dark:border-emerald-700/60 text-zinc-900 dark:text-zinc-100 shadow-2xs',
+      badge: 'bg-emerald-500/10 text-emerald-700 border-emerald-500/20 dark:bg-emerald-400/15 dark:text-emerald-300 dark:border-emerald-400/25',
+      glass: glassBase,
     },
     rose: {
       dot: 'bg-rose-500',
       dotRing: 'ring-2 ring-rose-500/25',
-      badge: 'bg-rose-500/12 text-rose-700 border-rose-500/25 dark:bg-rose-400/15 dark:text-rose-200 dark:border-rose-400/30',
-      glass: 'bg-rose-50/80 dark:bg-rose-950/45 border-rose-300/70 dark:border-rose-700/60 text-zinc-900 dark:text-zinc-100 shadow-2xs',
+      badge: 'bg-rose-500/10 text-rose-700 border-rose-500/20 dark:bg-rose-400/15 dark:text-rose-300 dark:border-rose-400/25',
+      glass: glassBase,
     },
     amber: {
       dot: 'bg-amber-500',
       dotRing: 'ring-2 ring-amber-500/25',
-      badge: 'bg-amber-500/12 text-amber-800 border-amber-500/30 dark:bg-amber-400/15 dark:text-amber-200 dark:border-amber-400/30',
-      glass: 'bg-amber-50/80 dark:bg-amber-950/45 border-amber-300/70 dark:border-amber-700/60 text-zinc-900 dark:text-zinc-100 shadow-2xs',
+      badge: 'bg-amber-500/10 text-amber-700 border-amber-500/20 dark:bg-amber-400/15 dark:text-amber-300 dark:border-amber-400/25',
+      glass: glassBase,
     },
     sky: {
       dot: 'bg-sky-500',
       dotRing: 'ring-2 ring-sky-500/25',
-      badge: 'bg-sky-500/12 text-sky-800 border-sky-500/25 dark:bg-sky-400/15 dark:text-sky-200 dark:border-sky-400/30',
-      glass: 'bg-sky-50/80 dark:bg-sky-950/45 border-sky-300/70 dark:border-sky-700/60 text-zinc-900 dark:text-zinc-100 shadow-2xs',
+      badge: 'bg-sky-500/10 text-sky-700 border-sky-500/20 dark:bg-sky-400/15 dark:text-sky-300 dark:border-sky-400/25',
+      glass: glassBase,
     },
     violet: {
       dot: 'bg-violet-500',
       dotRing: 'ring-2 ring-violet-500/25',
-      badge: 'bg-violet-500/12 text-violet-800 border-violet-500/25 dark:bg-violet-400/15 dark:text-violet-200 dark:border-violet-400/30',
-      glass: 'bg-violet-50/80 dark:bg-violet-950/45 border-violet-300/70 dark:border-violet-700/60 text-zinc-900 dark:text-zinc-100 shadow-2xs',
+      badge: 'bg-violet-500/10 text-violet-700 border-violet-500/20 dark:bg-violet-400/15 dark:text-violet-300 dark:border-violet-400/25',
+      glass: glassBase,
     },
     indigo: {
       dot: 'bg-indigo-500',
       dotRing: 'ring-2 ring-indigo-500/25',
-      badge: 'bg-indigo-500/12 text-indigo-800 border-indigo-500/25 dark:bg-indigo-400/15 dark:text-indigo-200 dark:border-indigo-400/30',
-      glass: 'bg-indigo-50/80 dark:bg-indigo-950/45 border-indigo-300/70 dark:border-indigo-700/60 text-zinc-900 dark:text-zinc-100 shadow-2xs',
+      badge: 'bg-indigo-500/10 text-indigo-700 border-indigo-500/20 dark:bg-indigo-400/15 dark:text-indigo-300 dark:border-indigo-400/25',
+      glass: glassBase,
     },
   };
 

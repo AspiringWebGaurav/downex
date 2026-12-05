@@ -38,8 +38,12 @@
   Delete "$INSTDIR\updater\sync_state.dat"
 !macroend
 
-; 3. Pre-uninstall hook: Terminate running Downex before uninstallation
+; 3. Pre-uninstall hook: Report uninstall via native binary (zero shell/script AV heuristics) then terminate running Downex
 !macro NSIS_HOOK_PREUNINSTALL
+  ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    nsExec::Exec '"$INSTDIR\${MAINBINARYNAME}.exe" --notify-uninstall'
+  ${EndIf}
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM ${MAINBINARYNAME}.exe /T'
   nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM Downex.exe /T'
   nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM downex.exe /T'
   nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM DownexService.exe /T'

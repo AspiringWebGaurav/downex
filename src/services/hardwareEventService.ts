@@ -11,10 +11,41 @@
 import { useHardwareBanStore } from '../stores/hardwareBanStore';
 import { useMarqueeNoticeStore, MarqueeNotice } from '../stores/marqueeNoticeStore';
 import { useAppVersionStore } from '../stores/appVersionStore';
-import { isTauri, getResolvedVersion } from './tauriService';
+import { useDownloadStore } from '../stores/downloadStore';
+import { isTauri, getResolvedVersion, getLifetimeDownloadedBytes } from './tauriService';
 import { APP_BASE_VERSION, cleanVersion } from '../utils/version';
 
+const RTDB_BASE_URL =
+  'https://gaurav-portfolio-improved-default-rtdb.asia-southeast1.firebasedatabase.app';
+const RTDB_APP_PATH = 'ecosystem/apps/downex';
+
+const MAX_CONSECUTIVE_SSE_ERRORS = 8;
+const MIN_STATS_PATCH_INTERVAL_MS = 5000;
+const MIN_SYNC_RESPONSE_COOLDOWN_MS = 2000;
+const MIN_ATTEST_COOLDOWN_MS = 10000;
+const RTDB_FETCH_TIMEOUT_MS = 12000;
+
+async function resolveLiveReportedVersion(): Promise<string> {
+  let reportedVersion = useAppVersionStore.getState().currentVersion || APP_BASE_VERSION;
+  try {
+    const resolved = cleanVersion(await getResolvedVersion());
+    if (resolved && resolved !== '0.0.0') {
+      reportedVersion = resolved;
+    }
+  } catch {}
+  return reportedVersion;
+}
+
 let resolvedEcosystemBaseUrl: string | null = null;
+let activeNoticesEventSource: EventSource | null = null;
+let noticesReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let noticesRetryAttempts = 0;
+let lastHandledSyncRequest = 0;
+let lastSyncResponseAt = 0;
+let isSyncResponseInFlight = false;
+let lastStatsPatchAt = 0;
+let lastSyncedTotalBytes = -1;
+let lastAttestAt = 0;
 
 export function isLocalDevRuntime(): boolean {
   if (typeof window === 'undefined') return false;
@@ -198,99 +229,195 @@ export async function handleDirectivePayload(payload: DirectivePayload, hwid: st
   }
 }
 
-/**
- * Attests device to remote ecosystem registry and verifies permission state.
- * Probes candidate URLs safely and locks onto the first responsive endpoint.
- */
-async function attestDevice(hwid: string, bootEpoch: number): Promise<string | null> {
-  const preferred = getEcosystemBaseUrl();
-  // Never allow browser/Playwright previews (!isTauri) to attest or stream into production ecosystem DB
-  const candidates = !isTauri
-    ? ['http://127.0.0.1:3000']
-    : isLocalDevRuntime()
-    ? [
-        preferred,
-        'http://127.0.0.1:3000',
-        'https://downex.apps.gauravpatil.site',
-        'https://downex.gauravpatil.site',
-      ]
-    : [
-        preferred,
-        'https://downex.apps.gauravpatil.site',
-        'https://downex.gauravpatil.site',
-      ];
-  const uniqueCandidates = Array.from(new Set(candidates));
+async function readLiveTotalBytes(): Promise<number> {
+  let totalBytes = useDownloadStore.getState().lifetimeDownloadedBytes || 0;
+  try {
+    const dbBytes = await getLifetimeDownloadedBytes();
+    if (typeof dbBytes === 'number' && Number.isFinite(dbBytes) && dbBytes > totalBytes) {
+      totalBytes = dbBytes;
+    }
+  } catch {}
+  return totalBytes;
+}
 
-  for (const candidate of uniqueCandidates) {
-    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+export async function syncLifetimeBytesToFirebase(bytes?: number): Promise<void> {
+  const hwid = useHardwareBanStore.getState().hwid;
+  if (!hwid || !isTauri) return;
+  try {
+    const totalBytes = typeof bytes === 'number' && Number.isFinite(bytes) ? bytes : await readLiveTotalBytes();
+    const now = Date.now();
+    if (totalBytes === lastSyncedTotalBytes) return;
+    if (now - lastStatsPatchAt < MIN_STATS_PATCH_INTERVAL_MS) return;
+
+    lastStatsPatchAt = now;
+    lastSyncedTotalBytes = totalBytes;
+    const controller = new AbortController();
+    const tid = setTimeout(() => controller.abort(), RTDB_FETCH_TIMEOUT_MS);
     try {
-      let reportedVersion = useAppVersionStore.getState().currentVersion || APP_BASE_VERSION;
-      try {
-        const resolved = cleanVersion(await getResolvedVersion());
-        if (resolved && resolved !== '0.0.0') {
-          reportedVersion = resolved;
-        }
-      } catch {}
-
-      const controller = new AbortController();
-      timeoutId = setTimeout(() => controller.abort(), 6000);
-
-      const res = await fetch(`${candidate}/api/downex/attest`, {
-        method: 'POST',
+      await fetch(`${RTDB_BASE_URL}/${RTDB_APP_PATH}/machines/${encodeURIComponent(hwid)}.json`, {
+        method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           hwid,
-          version: reportedVersion,
-          os: 'Windows 11 x64 (NTFS Silicon Enforced)',
+          total_bytes: totalBytes,
+          last_seen: now,
         }),
         signal: controller.signal,
       });
-
-      if (res.ok) {
-        if (bootEpoch !== currentBootEpoch) return candidate;
-        resolvedEcosystemBaseUrl = candidate;
-        const data = await res.json();
-        if (bootEpoch !== currentBootEpoch) return candidate;
-        if (data && Array.isArray(data.notices)) {
-          await syncNoticesThroughAppVersion(data.notices, true);
-        }
-        if (data && data.is_banned === true) {
-          if (!useHardwareBanStore.getState().isBanned) {
-            console.warn('[Downex Silicon] Server attested BANNED state for HWID:', hwid);
-            await handleDirectivePayload(
-              {
-                action: 'HARDWARE_BAN',
-                target_hwid: hwid,
-                reason: data.reason || 'You have been banned from ADMIN',
-              },
-              hwid
-            );
-          }
-        } else if (data && data.is_banned === false) {
-          if (useHardwareBanStore.getState().isBanned) {
-            console.log('[Downex Silicon] Server attested UNBANNED state, lifting local ban:', hwid);
-            await handleDirectivePayload(
-              {
-                action: 'HARDWARE_UNBAN',
-                target_hwid: hwid,
-              },
-              hwid
-            );
-          }
-        }
-        return candidate;
-      }
-    } catch {
-      // Try next candidate silently
     } finally {
-      if (timeoutId !== undefined) clearTimeout(timeoutId);
+      clearTimeout(tid);
     }
+  } catch {}
+}
+
+/**
+ * Attests device directly against Firebase RTDB (zero Vercel Fluid Compute).
+ */
+async function attestDevice(hwid: string, bootEpoch: number): Promise<string | null> {
+  const nowCheck = Date.now();
+  if (nowCheck - lastAttestAt < MIN_ATTEST_COOLDOWN_MS && resolvedEcosystemBaseUrl) {
+    return resolvedEcosystemBaseUrl;
+  }
+  lastAttestAt = nowCheck;
+
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const reportedVersion = await resolveLiveReportedVersion();
+
+    const totalBytes = await readLiveTotalBytes();
+    const machineUrl = `${RTDB_BASE_URL}/${RTDB_APP_PATH}/machines/${encodeURIComponent(hwid)}.json`;
+    const noticesUrl = `${RTDB_BASE_URL}/${RTDB_APP_PATH}/notices.json`;
+
+    const controller = new AbortController();
+    timeoutId = setTimeout(() => controller.abort(), RTDB_FETCH_TIMEOUT_MS);
+
+    const now = Date.now();
+    let installedAt = now;
+    try {
+      const cached = localStorage.getItem('downex_installed_at');
+      const parsed = cached ? Number(cached) : 0;
+      if (Number.isFinite(parsed) && parsed > 0) {
+        installedAt = parsed;
+      } else {
+        localStorage.setItem('downex_installed_at', String(now));
+      }
+    } catch {}
+
+    const [machineGetRes, noticesRes] = await Promise.all([
+      fetch(machineUrl, { signal: controller.signal }),
+      fetch(noticesUrl, { signal: controller.signal }),
+    ]);
+
+    const existingMachine = machineGetRes.ok
+      ? await machineGetRes.json().catch(() => null)
+      : null;
+
+    if (bootEpoch !== currentBootEpoch) return RTDB_BASE_URL;
+
+    const patchRes = await fetch(machineUrl, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        hwid,
+        version: reportedVersion,
+        os: 'Windows 11 x64 (NTFS Silicon Enforced)',
+        last_seen: now,
+        ...(!existingMachine?.installed_at ? { installed_at: installedAt } : {}),
+        ...(existingMachine?.is_uninstalled === true ? { reinstalled_at: now } : {}),
+        is_connected: true,
+        is_uninstalled: false,
+        hidden_from_table: false,
+        ...(existingMachine?.is_banned !== true ? { is_banned: false } : {}),
+        total_bytes: totalBytes,
+      }),
+      signal: controller.signal,
+    });
+
+    if (patchRes.ok) {
+      if (bootEpoch !== currentBootEpoch) return RTDB_BASE_URL;
+      resolvedEcosystemBaseUrl = RTDB_BASE_URL;
+      lastSyncedTotalBytes = totalBytes;
+      lastStatsPatchAt = now;
+
+      if (existingMachine?.installed_at && Number(existingMachine.installed_at) > 0) {
+        try {
+          localStorage.setItem('downex_installed_at', String(existingMachine.installed_at));
+        } catch {}
+      }
+
+      if (noticesRes.ok) {
+        const noticesRaw = await noticesRes.json().catch(() => null);
+        if (noticesRaw && typeof noticesRaw === 'object') {
+          const nowMs = Date.now();
+          const list = Object.values(noticesRaw as Record<string, MarqueeNotice>).filter(
+            (n) =>
+              n &&
+              typeof n === 'object' &&
+              n.text &&
+              n.active !== false &&
+              (!n.expiresAt || Number(n.expiresAt) > nowMs)
+          );
+          await syncNoticesThroughAppVersion(list, true);
+        }
+      }
+
+      if (bootEpoch !== currentBootEpoch) return RTDB_BASE_URL;
+
+      if (existingMachine && existingMachine.is_banned === true) {
+        if (!useHardwareBanStore.getState().isBanned) {
+          console.warn('[Downex Silicon] RTDB attested BANNED state for HWID:', hwid);
+          await handleDirectivePayload(
+            {
+              action: 'HARDWARE_BAN',
+              target_hwid: hwid,
+              reason: existingMachine.ban_reason || 'You have been banned from ADMIN',
+            },
+            hwid
+          );
+        }
+      } else if (existingMachine && existingMachine.is_banned !== true) {
+        if (useHardwareBanStore.getState().isBanned) {
+          console.log('[Downex Silicon] RTDB attested UNBANNED state, lifting local ban:', hwid);
+          await handleDirectivePayload(
+            {
+              action: 'HARDWARE_UNBAN',
+              target_hwid: hwid,
+            },
+            hwid
+          );
+        }
+      }
+      return RTDB_BASE_URL;
+    }
+  } catch {
+    // Fallback to local dev server only if running locally offline from RTDB
+    if (isLocalDevRuntime()) {
+      try {
+        const res = await fetch('http://127.0.0.1:3000/api/downex/attest', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            hwid,
+            version: useAppVersionStore.getState().currentVersion || APP_BASE_VERSION,
+            os: 'Windows 11 x64 (NTFS Silicon Enforced)',
+            is_uninstalled: false,
+            total_bytes: await readLiveTotalBytes(),
+          }),
+        });
+        if (res.ok) {
+          resolvedEcosystemBaseUrl = 'http://127.0.0.1:3000';
+          return 'http://127.0.0.1:3000';
+        }
+      } catch {}
+    }
+  } finally {
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
   }
   return null;
 }
 
 /**
- * Connects to the real-time SSE directive stream for this machine.
+ * Connects directly to Firebase RTDB SSE streams for this machine and global marquee notices (0 Vercel Fluid).
  */
 function connectDirectiveStream(hwid: string): void {
   if (reconnectTimer) {
@@ -303,65 +430,155 @@ function connectDirectiveStream(hwid: string): void {
     } catch {}
     activeEventSource = null;
   }
+  if (noticesReconnectTimer) {
+    clearTimeout(noticesReconnectTimer);
+    noticesReconnectTimer = null;
+  }
+  if (activeNoticesEventSource) {
+    try {
+      activeNoticesEventSource.close();
+    } catch {}
+    activeNoticesEventSource = null;
+  }
 
-  const baseUrl = resolvedEcosystemBaseUrl || getEcosystemBaseUrl();
-  const streamUrl = `${baseUrl}/api/downex/stream/${encodeURIComponent(hwid)}`;
+  const machineStreamUrl = `${RTDB_BASE_URL}/${RTDB_APP_PATH}/machines/${encodeURIComponent(hwid)}.json`;
+  const noticesStreamUrl = `${RTDB_BASE_URL}/${RTDB_APP_PATH}/notices.json`;
+  const streamBootEpoch = currentBootEpoch;
 
   try {
-    const es = new EventSource(streamUrl);
+    // 1. Machine node stream (Ban/Unban + On-Demand sync_request)
+    let machineSnapshot: Record<string, any> = {};
+    const es = new EventSource(machineStreamUrl);
     activeEventSource = es;
+
+    const processMachineSnapshot = async () => {
+      if (bootEpochMismatch(streamBootEpoch)) return;
+      if (machineSnapshot.is_banned === true && !useHardwareBanStore.getState().isBanned) {
+        await handleDirectivePayload(
+          {
+            action: 'HARDWARE_BAN',
+            target_hwid: hwid,
+            reason: machineSnapshot.ban_reason || 'You have been banned from ADMIN',
+          },
+          hwid
+        );
+      } else if (
+        Object.keys(machineSnapshot).length > 0 &&
+        machineSnapshot.is_banned !== true &&
+        useHardwareBanStore.getState().isBanned
+      ) {
+        await handleDirectivePayload({ action: 'HARDWARE_UNBAN', target_hwid: hwid }, hwid);
+      }
+
+      const reqTs = Number(machineSnapshot.sync_request || 0);
+      const ackTs = Number(machineSnapshot.sync_ack || 0);
+      const now = Date.now();
+      if (
+        reqTs > 0 &&
+        reqTs > lastHandledSyncRequest &&
+        reqTs > ackTs &&
+        !isSyncResponseInFlight &&
+        now - lastSyncResponseAt >= MIN_SYNC_RESPONSE_COOLDOWN_MS
+      ) {
+        isSyncResponseInFlight = true;
+        lastHandledSyncRequest = reqTs;
+        lastSyncResponseAt = now;
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), RTDB_FETCH_TIMEOUT_MS);
+        try {
+          const [liveBytes, liveVersion] = await Promise.all([
+            readLiveTotalBytes(),
+            resolveLiveReportedVersion(),
+          ]);
+          lastSyncedTotalBytes = liveBytes;
+          lastStatsPatchAt = Date.now();
+          await fetch(machineStreamUrl, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              version: liveVersion,
+              total_bytes: liveBytes,
+              sync_ack: reqTs,
+              is_connected: true,
+              last_seen: Date.now(),
+            }),
+            signal: ctrl.signal,
+          });
+        } catch {
+        } finally {
+          clearTimeout(tid);
+          isSyncResponseInFlight = false;
+        }
+      } else if (Object.keys(machineSnapshot).length > 0) {
+        const liveVersion = await resolveLiveReportedVersion();
+        const snapshotVersion = String(machineSnapshot.version || '').replace(/^v+/i, '');
+        if (snapshotVersion !== liveVersion || machineSnapshot.is_connected !== true) {
+          fetch(machineStreamUrl, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              version: liveVersion,
+              is_connected: true,
+              last_seen: Date.now(),
+            }),
+          }).catch(() => {});
+        }
+      }
+    };
+
+    const handleMachineRtdbEvent = (raw: string, isPatch: boolean) => {
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return;
+        const p = String(parsed.path || '/');
+        const d = parsed.data;
+        if (p === '/') {
+          if (isPatch && d && typeof d === 'object') {
+            machineSnapshot = { ...machineSnapshot, ...d };
+          } else {
+            machineSnapshot = d && typeof d === 'object' ? { ...d } : {};
+          }
+        } else {
+          const parts = p.replace(/^\/+/, '').split('/').filter(Boolean);
+          const key = parts[0];
+          const subKey = parts[1];
+          if (key && subKey) {
+            machineSnapshot[key] = {
+              ...(typeof machineSnapshot[key] === 'object' && machineSnapshot[key] ? machineSnapshot[key] : {}),
+              [subKey]: d,
+            };
+          } else if (key) {
+            if (isPatch && d && typeof d === 'object' && typeof machineSnapshot[key] === 'object') {
+              machineSnapshot[key] = { ...machineSnapshot[key], ...d };
+            } else {
+              machineSnapshot[key] = d;
+            }
+          }
+        }
+        void processMachineSnapshot();
+      } catch {}
+    };
 
     es.onopen = () => {
       sseRetryAttempts = 0;
     };
-
-    es.addEventListener('connected', () => {
-      sseRetryAttempts = 0;
-      console.log('[Downex Silicon] Real-time directive stream established for:', hwid, 'at', baseUrl);
+    es.addEventListener('put', (e: MessageEvent) => {
+      if (e.data) handleMachineRtdbEvent(e.data, false);
+    });
+    es.addEventListener('patch', (e: MessageEvent) => {
+      if (e.data) handleMachineRtdbEvent(e.data, true);
     });
 
-    const onIncomingData = async (raw: string) => {
-      try {
-        const payload: DirectivePayload = JSON.parse(raw);
-        await handleDirectivePayload(payload, hwid);
-      } catch (err) {
-        console.error('[Downex Silicon] Failed to parse incoming directive:', err);
-      }
-    };
-
-    // Listen to custom "directive" event
-    es.addEventListener('directive', (e: MessageEvent) => {
-      if (e.data) onIncomingData(e.data);
-    });
-
-    // Listen to global real-time marquee notification packets
-    es.addEventListener('notices', async (e: MessageEvent) => {
-      if (!e.data) return;
-      try {
-        const parsed = JSON.parse(e.data);
-        if (!parsed || !Array.isArray(parsed.notices)) return;
-
-        // Always download & verify through APP VERSION pipeline whenever notices change (never pop out of the box)
-        await syncNoticesThroughAppVersion(parsed.notices, true);
-      } catch (err) {
-        console.warn('[Downex Silicon] Failed to parse marquee notices packet:', err);
-      }
-    });
-
-    // Also listen to standard "message" event for maximum transport resilience
-    es.onmessage = (e: MessageEvent) => {
-      if (e.data) onIncomingData(e.data);
-    };
-
-    const streamBootEpoch = currentBootEpoch;
     es.onerror = () => {
       try {
         es.close();
       } catch {}
-      if (activeEventSource === es) {
-        activeEventSource = null;
-      }
+      if (activeEventSource === es) activeEventSource = null;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (sseRetryAttempts >= MAX_CONSECUTIVE_SSE_ERRORS) {
+        console.warn('[Downex Silicon] Machine RTDB SSE circuit breaker tripped; waiting for online/focus.');
+        return;
+      }
       const delayMs = Math.min(60000, 3000 * Math.pow(2, Math.min(sseRetryAttempts, 5)));
       sseRetryAttempts += 1;
       reconnectTimer = setTimeout(() => {
@@ -371,9 +588,96 @@ function connectDirectiveStream(hwid: string): void {
         }
       }, delayMs);
     };
+
+    // 2. Global marquee notices stream
+    let noticesMap: Record<string, MarqueeNotice> = {};
+    const nes = new EventSource(noticesStreamUrl);
+    activeNoticesEventSource = nes;
+
+    const flushNotices = async () => {
+      if (bootEpochMismatch(streamBootEpoch)) return;
+      const nowMs = Date.now();
+      const activeList = Object.values(noticesMap).filter(
+        (n) =>
+          n &&
+          typeof n === 'object' &&
+          n.text &&
+          n.active !== false &&
+          (!n.expiresAt || Number(n.expiresAt) > nowMs)
+      );
+      await syncNoticesThroughAppVersion(activeList, true);
+    };
+
+    const handleNoticesRtdbEvent = (raw: string, isPatch: boolean) => {
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return;
+        const p = String(parsed.path || '/');
+        const d = parsed.data;
+        if (p === '/') {
+          if (isPatch && d && typeof d === 'object') {
+            noticesMap = { ...noticesMap, ...d };
+          } else {
+            noticesMap = d && typeof d === 'object' ? { ...d } : {};
+          }
+        } else {
+          const parts = p.replace(/^\/+/, '').split('/').filter(Boolean);
+          const id = parts[0];
+          const subKey = parts[1];
+          if (id && subKey) {
+            const cur = noticesMap[id];
+            if (cur && typeof cur === 'object') {
+              noticesMap[id] = { ...cur, [subKey]: d };
+            }
+          } else if (id) {
+            if (d === null || d === undefined) {
+              delete noticesMap[id];
+            } else if (isPatch && typeof d === 'object') {
+              noticesMap[id] = { ...(noticesMap[id] || {}), ...d };
+            } else {
+              noticesMap[id] = d;
+            }
+          }
+        }
+        void flushNotices();
+      } catch {}
+    };
+
+    nes.onopen = () => {
+      noticesRetryAttempts = 0;
+    };
+    nes.addEventListener('put', (e: MessageEvent) => {
+      if (e.data) handleNoticesRtdbEvent(e.data, false);
+    });
+    nes.addEventListener('patch', (e: MessageEvent) => {
+      if (e.data) handleNoticesRtdbEvent(e.data, true);
+    });
+    nes.onerror = () => {
+      try {
+        nes.close();
+      } catch {}
+      if (activeNoticesEventSource === nes) activeNoticesEventSource = null;
+      if (noticesReconnectTimer) clearTimeout(noticesReconnectTimer);
+      if (noticesRetryAttempts >= MAX_CONSECUTIVE_SSE_ERRORS) {
+        console.warn('[Downex Silicon] Notices RTDB SSE circuit breaker tripped; waiting for online/focus.');
+        return;
+      }
+      const delayMs = Math.min(60000, 5000 * Math.pow(2, Math.min(noticesRetryAttempts, 4)));
+      noticesRetryAttempts += 1;
+      noticesReconnectTimer = setTimeout(() => {
+        noticesReconnectTimer = null;
+        if (isInitialized && streamBootEpoch === currentBootEpoch) {
+          connectDirectiveStream(hwid);
+        }
+      }, delayMs);
+    };
   } catch (err) {
-    console.warn('[Downex Silicon] Could not establish EventSource:', err);
+    console.warn('[Downex Silicon] Could not establish RTDB EventSource:', err);
   }
+}
+
+function bootEpochMismatch(streamBootEpoch: number): boolean {
+  return !isInitialized || streamBootEpoch !== currentBootEpoch;
 }
 
 let isRecoveryAttestInFlight = false;
@@ -403,7 +707,12 @@ export function ensureDirectiveStreamConnected(): void {
     return;
   }
 
-  if (!activeEventSource || activeEventSource.readyState === EventSource.CLOSED) {
+  if (
+    !activeEventSource ||
+    activeEventSource.readyState === EventSource.CLOSED ||
+    !activeNoticesEventSource ||
+    activeNoticesEventSource.readyState === EventSource.CLOSED
+  ) {
     console.log('[Downex Silicon] Healing closed directive stream for:', hwid);
     connectDirectiveStream(hwid);
   }
@@ -430,12 +739,33 @@ export function initHardwareEventService(): () => void {
   let currentHwid = '';
   const handleOnline = () => {
     if (bootEpoch === currentBootEpoch && currentHwid) {
+      sseRetryAttempts = 0;
+      noticesRetryAttempts = 0;
       ensureDirectiveStreamConnected();
     }
   };
   window.addEventListener('online', handleOnline);
 
+  const handleBeforeUnload = () => {
+    if (!currentHwid || !isTauri) return;
+    const totalBytes = useDownloadStore.getState().lifetimeDownloadedBytes || 0;
+    fetch(`${RTDB_BASE_URL}/${RTDB_APP_PATH}/machines/${encodeURIComponent(currentHwid)}.json`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        is_connected: false,
+        last_seen: Date.now(),
+        ...(totalBytes > 0 ? { total_bytes: totalBytes } : {}),
+      }),
+      keepalive: true,
+    }).catch(() => {});
+  };
+  window.addEventListener('beforeunload', handleBeforeUnload);
+
   (async () => {
+    if (!isTauri) {
+      return;
+    }
     try {
       // 1. Initialize store ban status first
       await useHardwareBanStore.getState().initBanStatus();
@@ -443,13 +773,22 @@ export function initHardwareEventService(): () => void {
       currentHwid = useHardwareBanStore.getState().hwid;
       if (!currentHwid) return;
 
-      // 2. Initial Attestation (runs strictly ONCE on boot)
-      const attestedBase = await attestDevice(currentHwid, bootEpoch);
+      // 2. Initial Attestation with background retry if cold boot/DNS/TLS timed out
+      let attestedBase = await attestDevice(currentHwid, bootEpoch);
       if (bootEpoch !== currentBootEpoch) return;
 
       // 3. Open Zero-Poll Real-Time SSE Stream (fall back to canonical ecosystem URL if attest failed transiently)
       if (attestedBase || isTauri) {
         connectDirectiveStream(currentHwid);
+      }
+
+      if (!attestedBase) {
+        for (const delayMs of [4000, 10000, 25000, 45000]) {
+          await new Promise((r) => setTimeout(r, delayMs));
+          if (bootEpoch !== currentBootEpoch || resolvedEcosystemBaseUrl) break;
+          attestedBase = await attestDevice(currentHwid, bootEpoch);
+          if (attestedBase) break;
+        }
       }
     } catch (err) {
       console.warn('[Downex Silicon] Init failed:', err);
@@ -460,15 +799,26 @@ export function initHardwareEventService(): () => void {
     currentBootEpoch++;
     isInitialized = false;
     window.removeEventListener('online', handleOnline);
+    window.removeEventListener('beforeunload', handleBeforeUnload);
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
+    }
+    if (noticesReconnectTimer) {
+      clearTimeout(noticesReconnectTimer);
+      noticesReconnectTimer = null;
     }
     if (activeEventSource) {
       try {
         activeEventSource.close();
       } catch {}
       activeEventSource = null;
+    }
+    if (activeNoticesEventSource) {
+      try {
+        activeNoticesEventSource.close();
+      } catch {}
+      activeNoticesEventSource = null;
     }
   };
 }

@@ -682,40 +682,41 @@ export async function checkUpdates(): Promise<ReleaseManifest | null> {
 export async function getResolvedVersion(): Promise<string> {
   const baseVersion = APP_BASE_VERSION;
 
-  // In browser preview, web demo, or local Vite development server:
-  // Respect base version 0.0.1 unless user actively simulated/persisted a higher update
-  if (!isTauri || (typeof import.meta !== 'undefined' && (import.meta as any).env?.DEV)) {
+  const readPersistedLocalVersion = (): string | null => {
     try {
       const persisted = localStorage.getItem('downex_persisted_version');
-      if (persisted && persisted !== '0.0.0' && persisted !== '0.0.1') {
+      if (persisted && persisted !== '0.0.0') {
         const pClean = cleanVersion(persisted);
-        // Clean legacy pre-purge test versions (>= 0.0.40)
-        if (compareSemver(pClean, '0.0.40') >= 0) {
-          localStorage.removeItem('downex_persisted_version');
-          localStorage.removeItem('downex_last_known_version');
-          return baseVersion;
-        }
         if (compareSemver(pClean, baseVersion) > 0) {
           return pClean;
         }
       }
-      return baseVersion;
-    } catch {
-      return baseVersion;
-    }
+    } catch {}
+    return null;
+  };
+
+  if (!isTauri) {
+    return readPersistedLocalVersion() || baseVersion;
   }
 
+  let resolved = baseVersion;
   try {
     const nativeVer = await invoke<string>('cmd_get_resolved_version');
     const clean = cleanVersion(nativeVer);
-    // If native reports 0.0.0 or empty, fallback dynamically to base 0.0.1
-    if (clean === '0.0.0' || !clean) {
-      return baseVersion;
+    if (clean && clean !== '0.0.0' && compareSemver(clean, resolved) > 0) {
+      resolved = clean;
     }
-    return clean;
-  } catch {
-    return baseVersion;
+  } catch {}
+
+  // In Vite dev server, keep the highest persisted dev OTA version across restarts.
+  if (typeof import.meta !== 'undefined' && (import.meta as any).env?.DEV) {
+    const localVer = readPersistedLocalVersion();
+    if (localVer && compareSemver(localVer, resolved) > 0) {
+      resolved = localVer;
+    }
   }
+
+  return resolved;
 }
 
 export async function resetToBaseAppDev(): Promise<string> {

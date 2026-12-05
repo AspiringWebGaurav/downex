@@ -219,22 +219,21 @@ pub fn resolve_installed_version<R: tauri::Runtime>(
 
     #[cfg(debug_assertions)]
     {
-        // In dev mode, check sidecar and SQLite DB before base version fallback
-        // Strictly filter out legacy pre-purge test versions (>= 0.0.40)
+        // In dev mode, persist OTA-updated versions (>= base_version) across restarts so dev does not loop.
         if let Some(sidecar_ver) = read_sidecar_version(app) {
-            if sidecar_ver != "0.0.0" && compare_semver(&sidecar_ver, "0.0.40") == std::cmp::Ordering::Less {
+            if sidecar_ver != "0.0.0" && compare_semver(&sidecar_ver, &base_version) != std::cmp::Ordering::Less {
                 return sidecar_ver;
             }
         }
         if let Some(db_mgr) = db {
             if let Some(db_ver) = read_db_installed_version(db_mgr) {
-                if db_ver != "0.0.0" && compare_semver(&db_ver, "0.0.40") == std::cmp::Ordering::Less {
+                if db_ver != "0.0.0" && compare_semver(&db_ver, &base_version) != std::cmp::Ordering::Less {
                     return db_ver;
                 }
             }
         } else if let Some(state) = app.try_state::<crate::AppState>() {
             if let Some(db_ver) = read_db_installed_version(&state.db) {
-                if db_ver != "0.0.0" && compare_semver(&db_ver, "0.0.40") == std::cmp::Ordering::Less {
+                if db_ver != "0.0.0" && compare_semver(&db_ver, &base_version) != std::cmp::Ordering::Less {
                     return db_ver;
                 }
             }

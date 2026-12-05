@@ -891,6 +891,11 @@ export const useDownloadStore = create<DownloadStore>((set, get) => ({
         completionSyncTimer = setTimeout(async () => {
           completionSyncTimer = null;
           await get().loadItems();
+          import('../services/hardwareEventService')
+            .then(({ syncLifetimeBytesToFirebase }) =>
+              syncLifetimeBytesToFirebase(get().lifetimeDownloadedBytes)
+            )
+            .catch(() => {});
           const stillActive = get().items.some(
             (i) => i.status === 'downloading' || i.status === 'probing'
           );

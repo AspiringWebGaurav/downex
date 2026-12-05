@@ -182,14 +182,11 @@ pub fn run() {
 
             #[cfg(debug_assertions)]
             {
-                // In dev mode (npm run dev), ensure Base App 0.0.1 is always initialized
-                let _ = db.set_setting("installed_app_version", "0.0.1");
+                // Preserve persisted dev OTA version across restarts so dev app does not loop on 0.0.1.
                 let _ = db.delete_setting("pending_update_manifest");
                 let _ = crate::commands::clean_temp_staging_artifacts();
                 if let Ok(app_data) = app.path().app_data_dir() {
-                    let _ = std::fs::remove_file(app_data.join("installed_version.json"));
                     let _ = std::fs::remove_file(app_data.join("update_restart.flag"));
-                    let _ = std::fs::remove_file(app_data.join("executed_tasks.json"));
                 }
             }
 
